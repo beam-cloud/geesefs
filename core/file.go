@@ -51,6 +51,9 @@ type FileHandle struct {
 	lazyReadMu              sync.Mutex
 	lazyReadStage           *lazyReadStage
 	lazyReadDisabled        bool
+	// dirty is set once this handle created the inode or wrote through it.
+	// Only such handles take part in fsync-on-close.
+	dirty int32
 }
 
 // On Linux and MacOS, IOV_MAX = 1024
@@ -1291,6 +1294,18 @@ func (inode *Inode) setReadErrorLocked(err error) {
 	inode.readError = err
 }
 
+// markDirty records that this handle changed the file. The first call
+// registers the handle as one of the inode's writers.
+func (fh *FileHandle) markDirty() {
+	if atomic.CompareAndSwapInt32(&fh.dirty, 0, 1) {
+		atomic.AddInt32(&fh.inode.writeHandles, 1)
+	}
+}
+
+func (fh *FileHandle) isDirty() bool {
+	return atomic.LoadInt32(&fh.dirty) != 0
+}
+
 func (fh *FileHandle) Release() {
 	fh.abandonLazyRead("file handle released", nil)
 
@@ -1301,6 +1316,9 @@ func (fh *FileHandle) Release() {
 	}
 	if n == 0 {
 		fh.inode.Parent.addModified(-1)
+	}
+	if fh.isDirty() {
+		atomic.AddInt32(&fh.inode.writeHandles, -1)
 	}
 	fh.inode.fs.WakeupFlusher()
 }
