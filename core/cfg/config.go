@@ -200,8 +200,15 @@ var defaultHTTPTransport = http.Transport{
 		KeepAlive: 30 * time.Second,
 		DualStack: true,
 	}).DialContext,
-	MaxIdleConns:          1000,
-	MaxIdleConnsPerHost:   1000,
+	MaxIdleConns:        1000,
+	MaxIdleConnsPerHost: 1000,
+	// Without a limit, requests sent faster than they are answered each open
+	// a connection, and each connection takes one of the host's local ports.
+	// Every mount in the process shares this transport, and the host's ports
+	// are shared with everything else on it. Requests over the limit wait
+	// for a connection. The limit equals the idle limit, so that no
+	// connection is opened only to be closed after one request.
+	MaxConnsPerHost:       1000,
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ExpectContinueTimeout: 10 * time.Second,

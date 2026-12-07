@@ -400,3 +400,16 @@ func TestFlushPartWaitsToRetryWhenPartCannotBeRead(t *testing.T) {
 		t.Fatal("the modified part was dropped after a failed read")
 	}
 }
+
+// Every mount in a process shares one transport, and with it the host's
+// local ports.
+func TestHTTPTransportLimitsConnectionsPerHost(t *testing.T) {
+	transport := cfg.GetHTTPTransport()
+	if transport.MaxConnsPerHost <= 0 {
+		t.Fatal("the shared transport opens any number of connections to one host")
+	}
+	if transport.MaxConnsPerHost > transport.MaxIdleConnsPerHost {
+		t.Fatalf("up to %d connections per host but only %d kept idle: the rest are closed after one request, and each close holds a local port for a minute",
+			transport.MaxConnsPerHost, transport.MaxIdleConnsPerHost)
+	}
+}
