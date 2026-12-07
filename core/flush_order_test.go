@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -213,5 +214,189 @@ func TestStagedUploadWaitsForEarlierUploadOfSameObject(t *testing.T) {
 	}
 	if len(gets) != 1 || gets[0].Start != 0 || gets[0].Count != 4 {
 		t.Fatalf("reads = %+v, want one read of bytes 0-4", gets)
+	}
+}
+
+// An inode whose file is longer than its object, with the difference cached
+// nowhere, is what an answer to an older, shorter upload used to leave behind.
+// An append to such a file can never be flushed: the bytes before it exist
+// nowhere. The flush used to ask for the empty range that is left once the
+// request is cut to the object's size, which is a request for the whole
+// object, fail without recording an error, and be started again at once.
+func TestFlushOfFileLongerThanItsObjectSendsNoRequest(t *testing.T) {
+	object := &fakeObject{}
+	backend := &TestBackend{GetBlobFunc: object.get, PutBlobFunc: object.put}
+	_, inode := newFSWithUploadedFile(t, backend, nil)
+
+	inode.mu.Lock()
+	inode.Attributes.Size = 8
+	inode.buffers.Add(4, []byte("two\n"), BUF_DIRTY, true)
+	inode.SetCacheState(ST_MODIFIED)
+	inode.mu.Unlock()
+
+	if !inode.TryFlush(MAX_FLUSH_PRIORITY) {
+		t.Fatal("the flusher did not pick up the modified file")
+	}
+	waitForInodeFlushes(t, inode, 0)
+	waitForNoRangeLocks(t, inode)
+
+	uploads, gets := object.seen()
+	if len(gets) != 0 || len(uploads) != 0 {
+		t.Fatalf("requests: reads=%+v uploads=%q, want none", gets, uploads)
+	}
+	inode.mu.Lock()
+	size, knownSize, state, dirty := inode.Attributes.Size, inode.knownSize, inode.CacheState, inode.buffers.AnyUnclean()
+	inode.mu.Unlock()
+	if size != 0 || knownSize != 0 || state != ST_CACHED || dirty {
+		t.Fatalf("after the flush: size=%d knownSize=%d state=%d dirty=%v, want the empty object's view: 0, 0, cached, clean",
+			size, knownSize, state, dirty)
+	}
+	if inode.TryFlush(MAX_FLUSH_PRIORITY) {
+		t.Fatal("the file was flushed again")
+	}
+}
+
+// The same inode, read instead of appended to.
+func TestReadOfFileLongerThanItsObjectSendsNoRequest(t *testing.T) {
+	object := &fakeObject{}
+	backend := &TestBackend{GetBlobFunc: object.get}
+	_, inode := newFSWithUploadedFile(t, backend, nil)
+	inode.mu.Lock()
+	inode.Attributes.Size = 4
+	inode.mu.Unlock()
+
+	fh := NewFileHandle(inode)
+	if _, _, err := fh.ReadFile(0, 4); mapAwsError(err) != syscall.ERANGE {
+		t.Fatalf("read of bytes the object lacks = %v, want ERANGE", err)
+	}
+	if _, gets := object.seen(); len(gets) != 0 {
+		t.Fatalf("reads sent = %+v, want none", gets)
+	}
+	inode.mu.Lock()
+	size := inode.Attributes.Size
+	inode.mu.Unlock()
+	if size != 0 {
+		t.Fatalf("size after the failed read = %d, want the object's 0", size)
+	}
+	if _, n, err := fh.ReadFile(0, 4); n != 0 || err != nil {
+		t.Fatalf("next read = %d bytes, %v; want end of file", n, err)
+	}
+}
+
+// GetBlob sends no Range header for a count of zero, so a request for an
+// empty range fetches the whole object.
+func TestLoadFromServerRequestsOnlyBytesTheObjectHas(t *testing.T) {
+	object := &fakeObject{content: []byte("one\ntwo\n")}
+	backend := &TestBackend{GetBlobFunc: object.get}
+	fuseFS, inode := newFSWithUploadedFile(t, backend, object.content)
+	fuseFS.flags.ReadMergeKB = 0
+
+	inode.mu.Lock()
+	inode.Attributes.Size = 12
+	inode.loadFromServer([]Range{{Start: 8, End: 12}}, 0, true)
+	_, loading, _ := inode.buffers.GetHoles(8, 4)
+	inode.loadFromServer([]Range{{Start: 0, End: 4}, {Start: 8, End: 12}}, 0, true)
+	inode.mu.Unlock()
+	if loading {
+		t.Fatal("bytes past the end of the object were marked as loading")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		_, gets := object.seen()
+		if len(gets) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bytes 0-4 were not requested")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	waitForNoRangeLocks(t, inode)
+	if _, _, err := inode.sendRead(backend, "notes.txt", 8, 0, nil); err != nil {
+		t.Fatalf("read of no bytes = %v", err)
+	}
+	if _, gets := object.seen(); len(gets) != 1 || gets[0].Start != 0 || gets[0].Count != 4 {
+		t.Fatalf("reads = %+v, want one read of bytes 0-4", gets)
+	}
+}
+
+// A flush that cannot read the rest of the file waits for the retry interval,
+// as one whose upload failed does. It used to be started again at once.
+func TestFlushWaitsToRetryWhenRestOfFileCannotBeRead(t *testing.T) {
+	object := &fakeObject{content: []byte("one\n")}
+	var reads int32
+	backend := &TestBackend{PutBlobFunc: object.put}
+	backend.GetBlobFunc = func(param *GetBlobInput) (*GetBlobOutput, error) {
+		atomic.AddInt32(&reads, 1)
+		return nil, syscall.EACCES
+	}
+	_, inode := newFSWithUploadedFile(t, backend, object.content)
+
+	inode.mu.Lock()
+	inode.Attributes.Size = 8
+	inode.buffers.Add(4, []byte("two\n"), BUF_DIRTY, true)
+	inode.SetCacheState(ST_MODIFIED)
+	inode.mu.Unlock()
+
+	if !inode.TryFlush(MAX_FLUSH_PRIORITY) {
+		t.Fatal("the flusher did not pick up the modified file")
+	}
+	waitForInodeFlushes(t, inode, 0)
+	waitForNoRangeLocks(t, inode)
+
+	inode.mu.Lock()
+	flushErr, state, dirty := inode.flushError, inode.CacheState, inode.buffers.AnyUnclean()
+	inode.mu.Unlock()
+	if flushErr == nil {
+		t.Fatal("the failed flush recorded no error, so the flusher starts it again at once")
+	}
+	if state != ST_MODIFIED || !dirty {
+		t.Fatalf("state=%d dirty=%v after a failed read, want the append kept for the retry", state, dirty)
+	}
+	if inode.TryFlush(MAX_FLUSH_PRIORITY) {
+		t.Fatal("the flush was started again before the retry interval")
+	}
+	if got := atomic.LoadInt32(&reads); got != 1 {
+		t.Fatalf("reads = %d, want 1", got)
+	}
+	if uploads, _ := object.seen(); len(uploads) != 0 {
+		t.Fatalf("uploads = %q, want none", uploads)
+	}
+}
+
+func TestFlushPartWaitsToRetryWhenPartCannotBeRead(t *testing.T) {
+	flags := cfg.DefaultFlags()
+	flags.HashAttr = ""
+	fs := newUnitFS(flags)
+	backend := &TestBackend{}
+	backend.GetBlobFunc = func(param *GetBlobInput) (*GetBlobOutput, error) {
+		return nil, syscall.EACCES
+	}
+	root := newRootWithBackend(fs, backend)
+	inode := NewInode(fs, root, "model.bin")
+	inode.Id = 2
+	inode.SetCacheState(ST_MODIFIED)
+	_, partSize := fs.partRange(0)
+	inode.Attributes.Size = partSize
+	inode.knownSize = partSize
+	inode.knownETag = "etag-v1"
+	inode.mpu = &MultipartBlobCommitInput{
+		Key:      PString("model.bin"),
+		UploadId: PString("upload-id"),
+		Parts:    make([]*string, 10000),
+	}
+	inode.buffers.Add(0, []byte("dirty"), BUF_DIRTY, false)
+
+	inode.mu.Lock()
+	inode.flushPart(0)
+	flushErr, dirty := inode.flushError, inode.buffers.AnyUnclean()
+	inode.mu.Unlock()
+
+	if flushErr == nil {
+		t.Fatal("the failed part recorded no error, so the flusher starts it again at once")
+	}
+	if !dirty || inode.mpu == nil {
+		t.Fatal("the modified part was dropped after a failed read")
 	}
 }
