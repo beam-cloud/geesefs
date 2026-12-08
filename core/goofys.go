@@ -1713,6 +1713,16 @@ func (fs *Goofys) flushStagedFile(inode *Inode) error {
 	return fs.flushStagedFileDirect(inode)
 }
 
+// hasWriteInFlight reports whether a write of the inode's object is on its
+// way to the object store.
+//
+// LOCKS_EXCLUDED(inode.mu)
+func (inode *Inode) hasWriteInFlight() bool {
+	inode.mu.Lock()
+	defer inode.mu.Unlock()
+	return inode.IsFlushing > 0
+}
+
 // syncStagedFileWait is how long syncStagedFile sleeps between checks on a
 // flush that another goroutine is running.
 const syncStagedFileWait = 5 * time.Millisecond
@@ -1769,6 +1779,20 @@ func (fs *Goofys) flushStagedFileDirect(inode *Inode) (err error) {
 		return nil
 	}
 	if inode.renamingTo {
+		inode.mu.Unlock()
+		return nil
+	}
+	if inode.IsFlushing > 0 {
+		// Another write of this object is still on its way: the flush of the
+		// file as it was before this generation (an existing file that was
+		// emptied just before being rewritten is uploaded empty first), or a
+		// metadata copy. Two writes of one key in flight at once finish in
+		// any order. The object store keeps the one it received last and the
+		// inode keeps the size and ETag of the one answered last, so the
+		// object can end up empty, or the inode can believe it is. Wait for
+		// the earlier write: the staged flusher comes back on its next tick,
+		// syncStagedFile after syncStagedFileWait, and WaitForFlush after
+		// its pause.
 		inode.mu.Unlock()
 		return nil
 	}
@@ -2360,6 +2384,9 @@ func (fs *Goofys) WaitForFlush() {
 					if stagedFile.AwaitingRemoteRename() {
 						startedFlush = inode.TryFlush(1)
 					} else if stagedFile.flushing {
+					} else if inode.hasWriteInFlight() {
+						// flushStagedFileDirect waits for that write, so it
+						// would return at once: look again after the pause.
 					} else {
 						// Shutdown/unmount must persist every staged file regardless
 						// of the debounce window, otherwise recent writes can remain

@@ -793,13 +793,20 @@ func (fs *GoofysFuse) ReleaseFileHandle(
 		return nil
 	}
 
+	dirty := fh.isDirty()
 	fh.Release()
 	atomic.AddInt64(&fs.stats.noops, 1)
 	fuseLog.Debugln("ReleaseFileHandle", fh.inode.FullName(), op.Handle, fh.inode.Id)
 	delete(fs.fileHandles, op.Handle)
 	fs.mu.Unlock()
 
-	if fh.inode.fs.flags.FsyncOnClose {
+	// fsync-on-close is owed by the handle that changed the file, and only
+	// once the last writer is gone. Syncing on a read-only release (a reader
+	// peeking at a file being written, the kernel's security.capability
+	// lookup before a write) or while another handle is still writing
+	// uploads a half-written object and knocks the inode off the staged
+	// path, leaving the real upload to the debounce timer.
+	if fh.inode.fs.flags.FsyncOnClose && dirty && atomic.LoadInt32(&fh.inode.writeHandles) == 0 {
 		if fh.inode.StagedFile != nil {
 			err = fh.inode.fs.syncStagedFile(fh.inode)
 			if err != nil {
@@ -833,6 +840,8 @@ func (fs *GoofysFuse) CreateFile(
 	if err != nil {
 		return err
 	}
+	// The creating handle owns the new object even if it never writes.
+	fh.markDirty()
 
 	inode.SetAttributes(nil, &op.Mode, nil, &op.OpContext.Uid, &op.OpContext.Gid)
 
@@ -1006,6 +1015,7 @@ func (fs *GoofysFuse) WriteFile(
 		panic(fmt.Sprintf("WriteFile: can't find handle %v", op.Handle))
 	}
 	fs.mu.RUnlock()
+	fh.markDirty()
 
 	// Write through to staging directory if "staged write mode" is enabled
 	if fs.flags.StagedWriteModeEnabled {

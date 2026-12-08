@@ -4101,3 +4101,142 @@ func TestSyncTreeWaitsForStagedUpload(t *testing.T) {
 		t.Fatal("staged file still attached after a committed upload")
 	}
 }
+
+// fsync-on-close belongs to the last writer. A read-only handle released while
+// another handle is still writing (a reader peeking at the file, the kernel's
+// security.capability lookup before a write) must not upload the half-written
+// object; the writer's own release uploads it once, complete.
+func TestFsyncOnCloseWaitsForLastWriter(t *testing.T) {
+	var mu sync.Mutex
+	var uploads []int
+	backend := &TestBackend{}
+	backend.PutBlobFunc = func(param *PutBlobInput) (*PutBlobOutput, error) {
+		body, err := io.ReadAll(param.Body)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		uploads = append(uploads, len(body))
+		mu.Unlock()
+		now := time.Now()
+		return &PutBlobOutput{ETag: PString("etag"), LastModified: &now}, nil
+	}
+
+	flags := cfg.DefaultFlags()
+	flags.HashAttr = ""
+	flags.FsyncOnClose = true
+	flags.StagedWriteModeEnabled = true
+	flags.StagedWritePath = t.TempDir()
+	fs := newUnitFS(flags)
+	fs.inodes = make(map[fuseops.InodeID]*Inode)
+	fs.fileHandles = make(map[fuseops.HandleID]*FileHandle)
+	fs.nextHandleID = 1
+	root := newRootWithBackend(fs, backend)
+	fs.inodes[root.Id] = root
+	fuseFS := NewGoofysFuse(fs)
+	ctx := context.Background()
+
+	create := &fuseops.CreateFileOp{Parent: root.Id, Name: "file", Mode: 0644}
+	if err := fuseFS.CreateFile(ctx, create); err != nil {
+		t.Fatal(err)
+	}
+	inode := fs.inodes[create.Entry.Child]
+	first := bytes.Repeat([]byte("a"), 4096)
+	second := bytes.Repeat([]byte("b"), 4096)
+	if err := fuseFS.WriteFile(ctx, &fuseops.WriteFileOp{Inode: inode.Id, Handle: create.Handle, Data: first}); err != nil {
+		t.Fatal(err)
+	}
+
+	peek := &fuseops.OpenFileOp{Inode: inode.Id, OpenFlags: syscall.O_RDONLY}
+	if err := fuseFS.OpenFile(ctx, peek); err != nil {
+		t.Fatal(err)
+	}
+	if err := fuseFS.ReleaseFileHandle(ctx, &fuseops.ReleaseFileHandleOp{Handle: peek.Handle}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	early := len(uploads)
+	mu.Unlock()
+	if early != 0 {
+		t.Fatalf("read-only release uploaded %v while the writer was still open", uploads)
+	}
+
+	if err := fuseFS.WriteFile(ctx, &fuseops.WriteFileOp{Inode: inode.Id, Handle: create.Handle, Offset: int64(len(first)), Data: second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fuseFS.ReleaseFileHandle(ctx, &fuseops.ReleaseFileHandleOp{Handle: create.Handle}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(uploads) != 1 || uploads[0] != len(first)+len(second) {
+		t.Fatalf("writer release uploads = %v, want one upload of %d bytes", uploads, len(first)+len(second))
+	}
+}
+
+// Two writers on one inode: the first release must not upload a partial
+// object; the last writer's release uploads everything once.
+func TestFsyncOnCloseSyncsOnceAfterLastWriter(t *testing.T) {
+	var mu sync.Mutex
+	var uploads []int
+	backend := &TestBackend{}
+	backend.PutBlobFunc = func(param *PutBlobInput) (*PutBlobOutput, error) {
+		body, err := io.ReadAll(param.Body)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		uploads = append(uploads, len(body))
+		mu.Unlock()
+		now := time.Now()
+		return &PutBlobOutput{ETag: PString("etag"), LastModified: &now}, nil
+	}
+
+	flags := cfg.DefaultFlags()
+	flags.HashAttr = ""
+	flags.FsyncOnClose = true
+	flags.StagedWriteModeEnabled = true
+	flags.StagedWritePath = t.TempDir()
+	fs := newUnitFS(flags)
+	fs.inodes = make(map[fuseops.InodeID]*Inode)
+	fs.fileHandles = make(map[fuseops.HandleID]*FileHandle)
+	fs.nextHandleID = 1
+	root := newRootWithBackend(fs, backend)
+	fs.inodes[root.Id] = root
+	fuseFS := NewGoofysFuse(fs)
+	ctx := context.Background()
+
+	create := &fuseops.CreateFileOp{Parent: root.Id, Name: "file", Mode: 0644}
+	if err := fuseFS.CreateFile(ctx, create); err != nil {
+		t.Fatal(err)
+	}
+	inode := fs.inodes[create.Entry.Child]
+	other := &fuseops.OpenFileOp{Inode: inode.Id, OpenFlags: syscall.O_WRONLY}
+	if err := fuseFS.OpenFile(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte("x"), 4096)
+	if err := fuseFS.WriteFile(ctx, &fuseops.WriteFileOp{Inode: inode.Id, Handle: create.Handle, Data: chunk}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fuseFS.WriteFile(ctx, &fuseops.WriteFileOp{Inode: inode.Id, Handle: other.Handle, Offset: int64(len(chunk)), Data: chunk}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fuseFS.ReleaseFileHandle(ctx, &fuseops.ReleaseFileHandleOp{Handle: create.Handle}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	early := len(uploads)
+	mu.Unlock()
+	if early != 0 {
+		t.Fatalf("first writer's release uploaded %v while another writer was open", uploads)
+	}
+	if err := fuseFS.ReleaseFileHandle(ctx, &fuseops.ReleaseFileHandleOp{Handle: other.Handle}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(uploads) != 1 || uploads[0] != 2*len(chunk) {
+		t.Fatalf("uploads = %v, want one upload of %d bytes", uploads, 2*len(chunk))
+	}
+}

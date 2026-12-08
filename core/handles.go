@@ -262,7 +262,10 @@ type Inode struct {
 
 	dir *DirInodeData
 
-	fileHandles  int32
+	fileHandles int32
+	// writeHandles counts the open handles that created this inode or wrote
+	// through it; fsync-on-close runs when the last of them is released.
+	writeHandles int32
 	lastWriteEnd uint64
 
 	// cached/buffered data

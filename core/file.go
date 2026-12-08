@@ -51,6 +51,9 @@ type FileHandle struct {
 	lazyReadMu              sync.Mutex
 	lazyReadStage           *lazyReadStage
 	lazyReadDisabled        bool
+	// dirty is set once this handle created the inode or wrote through it.
+	// Only such handles take part in fsync-on-close.
+	dirty int32
 }
 
 // On Linux and MacOS, IOV_MAX = 1024
@@ -462,12 +465,46 @@ func (inode *Inode) OpenCacheFD() error {
 	return nil
 }
 
+// missesBytesPastObject reports whether a request ending at end needs bytes
+// that are in none of the inode's buffers (uncached), while the object is too
+// short to hold them. With no staged file either, no read can ever produce
+// those bytes. Callers return ERANGE, which is what the object store answers
+// to a read past the end of the object, so that the local view is dropped
+// instead of every read and every flush failing forever. Uncached readahead
+// past the object is not part of the request and does not count.
+//
+// LOCKS_REQUIRED(inode.mu)
+func (inode *Inode) missesBytesPastObject(uncached []Range, end uint64) bool {
+	for _, rr := range uncached {
+		start := MaxUInt64(rr.Start, inode.knownSize)
+		stop := MinUInt64(rr.End, end)
+		if start < stop {
+			s3Log.Warnf("Conflict detected (inode %v): bytes %v-%v of %v are not cached and the object has only %v bytes",
+				inode.Id, start, stop, inode.FullName(), inode.knownSize)
+			return true
+		}
+	}
+	return false
+}
+
 func (inode *Inode) loadFromServer(readRanges []Range, readAheadSize uint64, ignoreMemoryLimit bool) {
 	// Add readahead & merge adjacent requests
 	readRanges = mergeRA(readRanges, readAheadSize, inode.fs.flags.ReadMergeKB*1024)
-	last := &readRanges[len(readRanges)-1]
-	if last.End > inode.knownSize {
-		last.End = inode.knownSize
+	// The object has knownSize bytes. A range that ends up empty must not be
+	// requested: GetBlob sends a request without a Range header for it, which
+	// fetches the whole object and reads none of it.
+	inObject := readRanges[:0]
+	for _, rr := range readRanges {
+		if rr.End > inode.knownSize {
+			rr.End = inode.knownSize
+		}
+		if rr.Start < rr.End {
+			inObject = append(inObject, rr)
+		}
+	}
+	readRanges = inObject
+	if len(readRanges) == 0 {
+		return
 	}
 
 	// Split very large requests into smaller chunks to read in parallel
@@ -740,6 +777,9 @@ func (inode *Inode) LoadRange(offset, size uint64, readAheadSize uint64, ignoreM
 						inode.readCond.Broadcast()
 					}
 					if inode.StagedFile == nil {
+						if inode.missesBytesPastObject(readRanges, offset+size) {
+							return miss, syscall.ERANGE
+						}
 						inode.loadFromServer(readRanges, readAheadSize, ignoreMemoryLimit)
 						err = nil
 					} else {
@@ -756,6 +796,9 @@ func (inode *Inode) LoadRange(offset, size uint64, readAheadSize uint64, ignoreM
 				}
 			}
 		} else {
+			if inode.missesBytesPastObject(readRanges, offset+size) {
+				return true, syscall.ERANGE
+			}
 			inode.loadFromServer(readRanges, readAheadSize, ignoreMemoryLimit)
 		}
 	}
@@ -932,6 +975,10 @@ func (inode *Inode) retryReadWithETag(cloud StorageBackend, key string, offset, 
 }
 
 func (inode *Inode) sendRead(cloud StorageBackend, key string, offset, size uint64, ifMatch *string) (allocated int64, totalDone uint64, err error) {
+	if size == 0 {
+		// GetBlob has no way to ask for zero bytes: it would fetch the object.
+		return 0, 0, nil
+	}
 	atomic.AddInt64(&inode.fs.stats.cloudReadRequests, 1)
 	resp, err := cloud.GetBlob(&GetBlobInput{
 		Key:     key,
@@ -1291,6 +1338,18 @@ func (inode *Inode) setReadErrorLocked(err error) {
 	inode.readError = err
 }
 
+// markDirty records that this handle changed the file. The first call
+// registers the handle as one of the inode's writers.
+func (fh *FileHandle) markDirty() {
+	if atomic.CompareAndSwapInt32(&fh.dirty, 0, 1) {
+		atomic.AddInt32(&fh.inode.writeHandles, 1)
+	}
+}
+
+func (fh *FileHandle) isDirty() bool {
+	return atomic.LoadInt32(&fh.dirty) != 0
+}
+
 func (fh *FileHandle) Release() {
 	fh.abandonLazyRead("file handle released", nil)
 
@@ -1301,6 +1360,9 @@ func (fh *FileHandle) Release() {
 	}
 	if n == 0 {
 		fh.inode.Parent.addModified(-1)
+	}
+	if fh.isDirty() {
+		atomic.AddInt32(&fh.inode.writeHandles, -1)
 	}
 	fh.inode.fs.WakeupFlusher()
 }
@@ -2382,6 +2444,15 @@ func (inode *Inode) resetCache() {
 	inode.userMetadataDirty = 0
 	inode.hashMetadataDirty = false
 	inode.hashMetadataSync = false
+	// The local bytes are gone, so the local size goes with them. A cached
+	// inode that claims more bytes than its object has can never be read, and
+	// a later append to it can never be flushed. The refresh below repairs
+	// the size only if the object changed, so it cannot be left to that.
+	// Cluster mode is left alone: it passes sizes between nodes without the
+	// size of the object.
+	if inode.dir == nil && !inode.fs.flags.ClusterMode {
+		inode.Attributes.Size = inode.knownSize
+	}
 	inode.SetCacheState(ST_CACHED)
 	// Invalidate metadata entry
 	inode.SetAttrTime(time.Time{})
@@ -2411,6 +2482,15 @@ func (inode *Inode) flushSmallObject() {
 
 	sz := inode.Attributes.Size
 	inode.LockRange(0, sz, true)
+	// abandon gives this flush up. The flusher looks at the inode again at
+	// once, unless a flush error was recorded: then after the retry interval.
+	abandon := func() {
+		inode.UnlockRange(0, sz, true)
+		inode.IsFlushing -= inode.fs.flags.MaxParallelParts
+		atomic.AddInt64(&inode.fs.activeFlushers, -1)
+		inode.fs.WakeupFlusher()
+		inode.mu.Unlock()
+	}
 
 	if inode.CacheState == ST_MODIFIED {
 		_, err := inode.LoadRange(0, sz, 0, true)
@@ -2420,10 +2500,17 @@ func (inode *Inode) flushSmallObject() {
 			// cached version cannot be safely merged into that new generation.
 			s3Log.Warnf("Conflict detected (inode %v): File %v changed, was deleted, or was resized remotely; discarding local changes", inode.Id, inode.FullName())
 			inode.resetCache()
-			inode.IsFlushing -= inode.fs.flags.MaxParallelParts
-			atomic.AddInt64(&inode.fs.activeFlushers, -1)
-			inode.fs.WakeupFlusher()
-			inode.mu.Unlock()
+			abandon()
+			return
+		}
+		if err != nil && inode.Attributes.Size == sz {
+			// The rest of the object could not be read, and nothing changed
+			// the file meanwhile. Retry like a failed upload does, after the
+			// retry interval: an immediate retry fails the same way, and the
+			// flusher would spin on this inode, one request per turn.
+			log.Warnf("Failed to load small file %v (inode %v) to flush it: %v", inode.FullName(), inode.Id, err)
+			inode.recordFlushError(err)
+			abandon()
 			return
 		}
 	}
@@ -2439,11 +2526,13 @@ func (inode *Inode) flushSmallObject() {
 	// File size may have been changed in between
 	bufReader, bufIds, err := inode.getMultiReader(0, sz)
 	if err != nil {
-		inode.UnlockRange(0, sz, true)
-		inode.IsFlushing -= inode.fs.flags.MaxParallelParts
-		atomic.AddInt64(&inode.fs.activeFlushers, -1)
-		inode.fs.WakeupFlusher()
-		inode.mu.Unlock()
+		if inode.Attributes.Size == sz {
+			// The size did not change, so the file's bytes are not all in
+			// memory and the next attempt would find the same.
+			log.Errorf("BUG: Failed to get MultiReader for small file %v (inode %v, %v bytes): %v", key, inode.Id, sz, err)
+			inode.recordFlushError(err)
+		}
+		abandon()
 		return
 	}
 
@@ -2670,7 +2759,10 @@ func (inode *Inode) flushPart(part uint64) {
 			return
 		}
 		if err != nil {
+			// Retry after the retry interval, like a failed upload: the
+			// flusher would otherwise come straight back and read again.
 			log.Warnf("Failed to load part %v of object %v to flush it: %v", part, key, err)
+			inode.recordFlushError(err)
 			return
 		}
 		// File size may have been changed again
