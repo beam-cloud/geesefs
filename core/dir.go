@@ -1901,7 +1901,7 @@ func (parent *Inode) LookUpCached(name string) (inode *Inode, err error) {
 	inode = parent.findChildUnlocked(name)
 	if inode != nil {
 		ok = true
-		if expired(inode.AttrTime, parent.fs.flags.StatCacheTTL) {
+		if inode.lookupExpired() {
 			ok = false
 			if inode.CacheState != ST_CACHED ||
 				inode.isDir() && atomic.LoadInt64(&inode.dir.ModifiedChildren) > 0 {
@@ -1970,7 +1970,10 @@ func (parent *Inode) LookUp(name string, doSlurp bool) (*Inode, error) {
 		parent.mu.Lock()
 		inode := parent.findChildUnlocked(name)
 		parent.mu.Unlock()
-		return inode, nil
+		// A directory listing may outlive the hash of one of its children.
+		if inode == nil || !inode.lookupExpired() {
+			return inode, nil
+		}
 	}
 	if doSlurp {
 		// 99% of time it's impractical to do 2 HEAD requests per file when looking it up

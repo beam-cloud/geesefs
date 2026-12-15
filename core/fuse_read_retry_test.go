@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/jacobsa/fuse/fuseops"
 	"github.com/yandex-cloud/geesefs/core/cfg"
@@ -113,5 +114,132 @@ func TestFUSEReadRetriesCleanConditionalIdentityConflict(t *testing.T) {
 	}
 	if !invalidated.Load() {
 		t.Fatal("kernel inode was not invalidated after the remote identity changed")
+	}
+}
+
+// A peer replaced a warm file with an equal-length file. A successful lookup
+// changes its hash but not its inode number or size. FOPEN_KEEP_CACHE would
+// let the kernel bypass ReadFile and continue serving the previous bytes.
+func TestFUSEReopenReplacedCachedFile(t *testing.T) {
+	ctx := context.Background()
+	flags := cfg.DefaultFlags()
+	flags.ExternalCacheDirectIO = false
+	flags.NoPreloadDir = true
+	flags.MinFileSizeForHashKB = 0
+	flags.ExternalCacheClient = &fakeContentCache{
+		readContentInto: func(_ context.Context, hash string, offset int64, dst []byte, _ struct{ RoutingKey string }) (int64, error) {
+			return int64(copy(dst, hash[offset:])), nil
+		},
+	}
+	version := "v1"
+	heads := 0
+	backend := &TestBackend{
+		capabilities: &Capabilities{DirBlob: true},
+		HeadBlobFunc: func(param *HeadBlobInput) (*HeadBlobOutput, error) {
+			heads++
+			return &HeadBlobOutput{BlobItemOutput: BlobItemOutput{
+				Key: &param.Key, ETag: PString("etag-" + version), Size: 2,
+				Metadata: map[string]*string{flags.HashAttr: PString(version)},
+			}}, nil
+		},
+	}
+	fs := newUnitFS(flags)
+	root := newRootWithBackend(fs, backend)
+	fs.inodes = map[fuseops.InodeID]*Inode{root.Id: root}
+	fs.nextInodeID = root.Id + 1
+	fs.fileHandles = make(map[fuseops.HandleID]*FileHandle)
+	mount := NewGoofysFuse(fs)
+	lookup := func() *Inode {
+		t.Helper()
+		op := &fuseops.LookUpInodeOp{Parent: root.Id, Name: "weights"}
+		if err := mount.LookUpInode(ctx, op); err != nil {
+			t.Fatal(err)
+		}
+		inode := fs.inodes[op.Entry.Child]
+		if want := inode.AttrTime.Add(2 * time.Second); op.Entry.EntryExpiration != want || op.Entry.AttributesExpiration != want {
+			t.Fatalf("hashed entry expires at %v, want %v", op.Entry.EntryExpiration, want)
+		}
+		return inode
+	}
+	inode := lookup()
+	opens := 0
+	flags.EventCallback = func(event cfg.EventType, data map[string]interface{}) {
+		if event != cfg.EventCacheRead || data["path"] != "weights" || data["hash"] != version || data["size"] != uint64(2) {
+			t.Fatalf("unexpected read event: %s %v", event, data)
+		}
+		if !inode.mu.TryLock() {
+			t.Fatal("read callback ran under the inode lock")
+		}
+		inode.mu.Unlock()
+		opens++
+	}
+	open := func(keep bool) func() {
+		t.Helper()
+		op := &fuseops.OpenFileOp{Inode: inode.Id}
+		if err := mount.OpenFile(ctx, op); err != nil {
+			t.Fatal(err)
+		}
+		if op.KeepPageCache != keep || op.UseDirectIO {
+			t.Fatalf("opening %s: KeepPageCache=%v, want %v, directIO=%v", version, op.KeepPageCache, keep, op.UseDirectIO)
+		}
+		read := &fuseops.ReadFileOp{Inode: inode.Id, Handle: op.Handle, Size: 2}
+		if err := mount.ReadFile(ctx, read); err != nil {
+			t.Fatal(err)
+		}
+		if read.Callback != nil {
+			defer read.Callback()
+		}
+		if got := string(bytes.Join(read.Data, nil)); got != version {
+			t.Fatalf("read %q, want %q", got, version)
+		}
+		return func() {
+			if err := mount.ReleaseFileHandle(ctx, &fuseops.ReleaseFileHandleOp{Handle: op.Handle}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	open(true)()
+	if lookup() != inode || heads != 1 {
+		t.Fatalf("cold lookup + warm reopen used %d HEADs, want 1", heads)
+	}
+	expire := func() {
+		inode.AttrTime = time.Now().Add(-3 * time.Second)
+		if lookup() != inode {
+			t.Fatal("lookup replaced the inode")
+		}
+	}
+	// A cached directory listing must not extend the child's TTL.
+	root.dir.Gaps = []*SlurpGap{{start: "a", end: "z", loadTime: time.Now()}}
+	expire()
+	closeOld := open(true)
+	version = "v2"
+	expire()
+	closeOld()
+	closeFirst := open(false)
+	open(false)()
+	closeFirst()
+	open(true)()
+	if opens != 5 {
+		t.Fatalf("cache read events = %d, want 5 (one per clean hashed open)", opens)
+	}
+	if heads != 3 {
+		t.Fatalf("HEADs = %d, want one per expired lookup plus the cold lookup", heads)
+	}
+
+	// A LIST can report a new ETag before a HEAD supplies the new hash.
+	version = "v3"
+	inode.hashMetadataChecked = true
+	inode.SetFromBlobItem(&BlobItemOutput{ETag: PString("etag-v3"), Size: 2})
+	if inode.cacheHashForLog() != "" || !NewFileHandle(inode).shouldRetrieveHash() {
+		t.Fatal("LIST carried the previous object's hash across an ETag change")
+	}
+	open(false)()
+	open(true)()
+	if opens != 6 {
+		t.Fatalf("read event was emitted for an unverified open: got %d events", opens)
+	}
+	if heads != 4 {
+		t.Fatalf("missing metadata should be filled once, got %d total HEADs", heads)
 	}
 }

@@ -298,11 +298,13 @@ func (fs *GoofysFuse) LookUpInode(
 	}
 
 	inode.Ref()
+	inode.mu.Lock()
 	op.Entry.Child = inode.Id
 	op.Entry.Attributes = inode.InflateAttributes()
-	op.Entry.AttributesExpiration = time.Now().Add(fs.flags.StatCacheTTL)
+	op.Entry.AttributesExpiration = inode.lookupExpiryLocked(time.Now())
 	op.Entry.EntryExpiration = op.Entry.AttributesExpiration
-	inode.SetExpireLocked(op.Entry.AttributesExpiration)
+	inode.SetExpireTime(op.Entry.AttributesExpiration)
+	inode.mu.Unlock()
 
 	return
 }
@@ -404,7 +406,7 @@ func (fs *GoofysFuse) ReadDir(
 			e.mu.Lock()
 			inodeEntry.Child = e.Id
 			inodeEntry.Attributes = e.InflateAttributes()
-			inodeEntry.AttributesExpiration = time.Now().Add(fs.flags.StatCacheTTL)
+			inodeEntry.AttributesExpiration = e.lookupExpiryLocked(time.Now())
 			inodeEntry.EntryExpiration = inodeEntry.AttributesExpiration
 			e.SetExpireTime(inodeEntry.AttributesExpiration)
 			dirent = makeDirEntry(e, dh.lastExternalOffset)
@@ -485,18 +487,32 @@ func (fs *GoofysFuse) OpenFile(
 		return
 	}
 
-	op.Handle = fs.AddFileHandle(fh)
-
 	op.KeepPageCache = false
-	if op.OpenFlags.IsReadOnly() && fs.shouldUseExternalCacheFUSEFastPath(in) {
-		if fs.flags.ExternalCacheDirectIO {
-			op.UseDirectIO = true
-		} else {
-			op.KeepPageCache = true
+	if op.OpenFlags.IsReadOnly() && fs.flags.ExternalCacheClient != nil {
+		in.mu.Lock()
+		hash := in.externalCacheHashLocked()
+		if in.pageCacheReady != nil && !in.pageCacheReady.Load() {
+			fh.pageCacheReady = in.pageCacheReady
 		}
-		fh.prefetchExternalCachePagesOnOpen()
+		var opened cacheEvent
+		if len(hash) > 0 && fs.flags.EventCallback != nil && in.CacheState == ST_CACHED &&
+			in.knownETag != "" && in.Attributes.Size == in.knownSize {
+			opened = cacheEvent{path: in.FullName(), hash: string(hash), size: in.knownSize}
+		}
+		in.mu.Unlock()
+		if len(hash) > 0 {
+			// Concurrent opens can complete out of order. Keep dropping old
+			// kernel pages until one handle on this version has been released.
+			op.UseDirectIO = fs.flags.ExternalCacheDirectIO
+			op.KeepPageCache = !op.UseDirectIO && fh.pageCacheReady == nil
+			fh.prefetchExternalCachePagesOnOpen()
+		}
+		if opened.hash != "" {
+			fs.emitExternalCacheEvent(cfg.EventCacheRead, opened, "open")
+		}
 	}
 
+	op.Handle = fs.AddFileHandle(fh)
 	return
 }
 
@@ -793,6 +809,9 @@ func (fs *GoofysFuse) ReleaseFileHandle(
 		return nil
 	}
 
+	if fh.pageCacheReady != nil {
+		fh.pageCacheReady.Store(true)
+	}
 	dirty := fh.isDirty()
 	fh.Release()
 	atomic.AddInt64(&fs.stats.noops, 1)
