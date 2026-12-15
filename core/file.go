@@ -53,7 +53,8 @@ type FileHandle struct {
 	lazyReadDisabled        bool
 	// dirty is set once this handle created the inode or wrote through it.
 	// Only such handles take part in fsync-on-close.
-	dirty int32
+	dirty          int32
+	pageCacheReady *atomic.Bool
 }
 
 // On Linux and MacOS, IOV_MAX = 1024

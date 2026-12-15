@@ -702,11 +702,15 @@ func (fs *Goofys) clearCacheEventStatus(cacheEvent cacheEvent) {
 }
 
 func (fs *Goofys) emitExternalCacheStoredEvent(cacheEvent cacheEvent, source string) {
+	fs.emitExternalCacheEvent(cfg.EventCacheTriggered, cacheEvent, source)
+}
+
+func (fs *Goofys) emitExternalCacheEvent(event cfg.EventType, cacheEvent cacheEvent, source string) {
 	if fs.flags.EventCallback == nil {
 		return
 	}
 
-	fs.flags.EventCallback(cfg.EventCacheTriggered, map[string]interface{}{
+	fs.flags.EventCallback(event, map[string]interface{}{
 		"path":         cacheEvent.path,
 		"inode":        cacheEvent.path,
 		"hash":         cacheEvent.hash,

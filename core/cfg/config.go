@@ -222,6 +222,7 @@ type EventType string
 
 const (
 	EventCacheTriggered     EventType = "cache_triggered"
+	EventCacheRead          EventType = "cache_read"
 	EventStagedFileUploaded EventType = "staged_file_uploaded"
 )
 

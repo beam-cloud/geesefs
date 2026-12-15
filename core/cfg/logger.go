@@ -57,11 +57,13 @@ func initFileLoggers(logFile string) {
 }
 
 func SetCloudLogLevel(level logrus.Level) {
+	mu.Lock()
+	defer mu.Unlock()
 	cloudLogLevel = level
 
 	for k, logr := range loggers {
 		if k != "main" && k != "fuse" {
-			logr.Level = level
+			logr.SetLevel(level)
 		}
 	}
 }
@@ -112,14 +114,14 @@ func GetLogger(name string) *LogHandle {
 
 	if logger, ok := loggers[name]; ok {
 		if name != "main" && name != "fuse" {
-			logger.Level = cloudLogLevel
+			logger.SetLevel(cloudLogLevel)
 		}
 		return logger
 	} else {
 		logger := NewLogger(name)
 		loggers[name] = logger
 		if name != "main" && name != "fuse" {
-			logger.Level = cloudLogLevel
+			logger.SetLevel(cloudLogLevel)
 		}
 		return logger
 	}

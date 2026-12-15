@@ -303,6 +303,10 @@ type Inode struct {
 	knownSize uint64
 	knownETag string
 
+	// Each replacement gets its own acknowledgement. A release from the
+	// previous version must never allow its pages to survive a new open.
+	pageCacheReady *atomic.Bool
+
 	// the refcnt is an exception, it's protected with atomic access
 	// being part of parent.dir.Children increases refcnt by 1
 	refcnt int64
@@ -424,6 +428,15 @@ func (inode *Inode) setFromBlobItemLocked(item *BlobItemOutput) {
 				" (%v, %v) differs from local (%v, %v). File is changed remotely, dropping cache",
 				inode.Id, inode.FullName(), NilStr(item.ETag), item.Size, inode.knownETag, inode.knownSize)
 		}
+		if !inode.isDir() && (inode.knownETag != "" || inode.knownSize > 0) {
+			// LIST can change the identity without returning any metadata.
+			// Never carry a cached hash (or a negative hash lookup) forward.
+			inode.userMetadata = nil
+			inode.hashMetadataChecked = false
+			if inode.fs.flags.ExternalCacheClient != nil && !inode.fs.flags.ExternalCacheDirectIO {
+				inode.pageCacheReady = new(atomic.Bool)
+			}
+		}
 		inode.resetCache()
 		inode.Attributes.Size = item.Size
 		inode.knownSize = item.Size
@@ -528,20 +541,33 @@ func (inode *Inode) cacheHashForLog() string {
 	return string(inode.userMetadata[inode.fs.flags.HashAttr])
 }
 
-func (fs *Goofys) shouldUseExternalCacheFUSEFastPath(inode *Inode) bool {
-	if fs == nil || fs.flags == nil || fs.flags.ExternalCacheClient == nil || fs.flags.HashAttr == "" || inode == nil {
-		return false
+// LOCKS_REQUIRED(inode.mu)
+func (inode *Inode) externalCacheHashLocked() []byte {
+	flags := inode.fs.flags
+	if flags.ExternalCacheClient == nil || flags.HashAttr == "" || inode.isDir() ||
+		inode.StagedFile != nil || inode.buffers.AnyUnclean() {
+		return nil
 	}
+	return inode.userMetadata[flags.HashAttr]
+}
 
+// A warm kernel read may bypass ReadFile entirely. Bound both dentry and
+// userspace lookup caching by the last observation of the hashed object,
+// not by the time an unrelated lookup or readdir extended the kernel TTL.
+// LOCKS_REQUIRED(inode.mu)
+func (inode *Inode) lookupExpiryLocked(base time.Time) time.Time {
+	const hashTTL = 2 * time.Second
+	ttl := inode.fs.flags.StatCacheTTL
+	if ttl > hashTTL && inode.CacheState == ST_CACHED && len(inode.externalCacheHashLocked()) != 0 {
+		return inode.AttrTime.Add(hashTTL)
+	}
+	return base.Add(ttl)
+}
+
+func (inode *Inode) lookupExpired() bool {
 	inode.mu.Lock()
 	defer inode.mu.Unlock()
-
-	if inode.StagedFile != nil || inode.buffers.AnyUnclean() || inode.userMetadata == nil {
-		return false
-	}
-
-	hash := inode.userMetadata[fs.flags.HashAttr]
-	return len(hash) > 0
+	return !inode.lookupExpiryLocked(inode.AttrTime).After(time.Now())
 }
 
 func (inode *Inode) touch() {
